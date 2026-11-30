@@ -89,6 +89,29 @@ class Generation(unittest.TestCase):
         with llm.database() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM recent WHERE scope LIKE 'variation:%'").fetchone()[0], 20)
 
+    def test_verbose_wildcard_and_old_history_stay_out_of_payloads(self):
+        scene = "An elaborate portrait in a sunny meadow with a lace collar and distant yellow flowers."
+        with llm.database() as db:
+            llm.remember(db, "category:eye color", scene, 5)
+        self.answers = [scene, "amber", "braided crown"]
+        node = llm.LLMPromptVariations()
+        result = node.generate("PRIVATE {{eye color}} / {{hair style}}", **self.args, mode=llm.SELECTED,
+                               count=1, additional_rules="PRIVATE whole-prompt rule")
+        self.assertEqual(result["result"][0], "PRIVATE amber / braided crown")
+        self.assertEqual(len(self.calls), 3)
+        for i, call in enumerate(self.calls):
+            raw = json.dumps(call)
+            self.assertNotIn("PRIVATE", raw)
+            self.assertNotIn(scene, raw)
+            self.assertNotIn(llm.VISUAL_RULES, raw)
+            fields = json.loads(call["messages"][1]["content"])
+            self.assertEqual(fields["category"], "eye color" if i < 2 else "hair style")
+            self.assertNotIn("prompt", fields)
+
+        self.answers = [scene] * 4
+        with self.assertRaisesRegex(ValueError, "Wildcard 'eye color'"):
+            node.generate("PRIVATE {{eye color}}", **self.args, mode=llm.SELECTED, count=1)
+
     def test_combined_markers(self):
         node = pack.NODE_CLASS_MAPPINGS["LLMPromptVariations"]()
         prompt = "PRIVATE {{outdoor setting}} / {{hair style|braids}}."

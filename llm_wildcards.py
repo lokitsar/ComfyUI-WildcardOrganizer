@@ -209,6 +209,32 @@ def fresh(db, chat, scope, depth, task, fields, original="", word_range=None):
     raise ValueError("The model did not produce a distinct single-line answer after four attempts. Try more examples, a shorter category history or another model.")
 
 
+def short_slot(value):
+    return (0 < len(value) <= 96 and len(value.splitlines()) == 1
+            and 0 < len(WORDS.findall(value)) <= 12
+            and not re.search(r"[.!?;](?:\s|$)|[{}]", value))
+
+
+def choose_slot(db, chat, category, selected):
+    name = category["name"]
+    scope = "category:" + name
+    depth = category["depth"]
+    fields = {"category": name, "instruction": category["instruction"], "examples": category["examples"]}
+    if selected:
+        fields["replace_this_phrase"] = selected
+    fields["recent"] = [v for v in history(db, scope, depth) if short_slot(v)]
+    task = ("Fill one wildcard with a single value from the named category. "
+            "Use the shortest natural word or phrase, preferably 1–5 words, maximum 12. "
+            "Use any supplied examples only as a guide to the kind of value requested. "
+            "Return the value alone. Omit sentences, surrounding scene details, labels and explanations.")
+    for _ in range(4):
+        value = chat.ask(task, fields).strip().strip('"').removesuffix(".").rstrip()
+        if short_slot(value) and normalized(value) != normalized(selected) and remember(db, scope, value, depth):
+            return value
+        fields["correction"] = "Choose another concise category value. Reply with just the word or phrase."
+    raise ValueError(f"Wildcard '{name}' did not produce a new short phrase after four tries. Check its instructions and examples.")
+
+
 def slot_prompt(db, chat, source, matches, categories, restore_selected=False):
     pieces = []
     end = 0
@@ -220,12 +246,7 @@ def slot_prompt(db, chat, source, matches, categories, restore_selected=False):
         if restore_selected and match[2] is not None:
             resolved[key] = selected
         elif key not in resolved:
-            cat = categories[name]
-            fields = {"category": name, "instruction": cat["instruction"], "examples": cat["examples"]}
-            if selected:
-                fields["replace_this_phrase"] = selected
-            resolved[key] = fresh(db, chat, "category:" + name, cat["depth"],
-                                  "Choose a random word or short phrase in the requested category. " + VISUAL_RULES, fields, selected)
+            resolved[key] = choose_slot(db, chat, categories[name], selected)
         pieces.extend([source[end:match.start()], resolved[key]])
         end = match.end()
     return "".join(pieces) + source[end:]
