@@ -5,11 +5,13 @@ import json
 import os
 import re
 import sqlite3
+import sys
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-import requests
+import aiohttp
 
 PROVIDERS = {
     "PolyStrata": "http://127.0.0.1:8080/v1",
@@ -31,6 +33,15 @@ VARIATION_TASK = (
     "where possible. Do not merely paraphrase, invent a different scene, summarize or embellish. "
     "Follow additional_rules for what to keep or vary within these constraints. Match the source length "
     "using the supplied word range. " + VISUAL_RULES
+)
+EDIT_TASK = (
+    "Create a variation of the same image by editing the source prompt. Return only a JSON array of "
+    "objects with string keys 'find' and 'replace'. For each find, copy a unique, exact passage from "
+    "the source. Use enough surrounding words to identify it. Keep edits disjoint. Vary a few visible "
+    "details and obey additional_rules about what to keep or change. Preserve composition, subject, "
+    "style and approximate length unless the requested details change. Include edits to resolve any "
+    "exclusions or nonvisual descriptions already in the source. Text outside your edits stays intact. "
+    "Produce a different result from recent variations. " + VISUAL_RULES
 )
 WORDS = re.compile(r"\w+(?:['’-]\w+)*")
 NEGATION = re.compile(r"(?<![\w-])(?:no\s+(?!\d)|not\s+|without\s+|do\s+not\s+|avoid\s+|free\s+of\s+)", re.I)
@@ -99,8 +110,8 @@ def register_routes(routes):
             raise web.HTTPBadRequest(text="Choose a supported provider.")
         try:
             chat = Chat(item["provider"], item.get("local_base_url", ""), "")
-            models = await asyncio.to_thread(chat.models)
-        except requests.RequestException:
+            models = await chat.models()
+        except (aiohttp.ClientError, TimeoutError):
             raise web.HTTPBadGateway(text="Could not reach the model server. Check the server address and try again.")
         except (ValueError, RuntimeError) as error:
             raise web.HTTPBadRequest(text=str(error))
@@ -144,6 +155,36 @@ def remember(db, scope, value, depth):
     return True
 
 
+def check_interrupt():
+    # ComfyUI loads this module before executing nodes. Standalone callers have no Stop flag.
+    management = sys.modules.get("comfy.model_management")
+    if management is not None:
+        management.throw_exception_if_processing_interrupted()
+
+
+async def provider_json(method, url, headers, payload=None):
+    timeout = aiohttp.ClientTimeout(total=180 if payload is not None else 25, connect=10)
+    async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+        async with session.request(method, url, headers=headers, json=payload, allow_redirects=False) as response:
+            if response.status != 200:
+                raise RuntimeError(f"Provider returned HTTP {response.status}. Check the model, endpoint and credentials.")
+            return await response.json(content_type=None)
+
+
+async def interruptible(operation, *args):
+    check_interrupt()
+    pending = asyncio.create_task(operation(*args))
+    try:
+        while not pending.done():
+            await asyncio.wait([pending], timeout=0.2)
+            check_interrupt()
+        return pending.result()
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
+
+
 class Chat:
     def __init__(self, provider, local_base_url, model):
         self.base = PROVIDERS[provider]
@@ -158,54 +199,102 @@ class Chat:
             if urlsplit(self.base).scheme not in ("http", "https"):
                 raise ValueError("Specify an HTTP or HTTPS local server base URL ending in /v1.")
 
-    def models(self):
-        response = requests.get(self.base + "/models", headers=self.headers, timeout=(5, 20), allow_redirects=False)
-        if response.status_code != 200:
-            raise RuntimeError(f"Model list returned HTTP {response.status_code}. Check the provider, key and server address.")
-        items = response.json().get("data") or []
+    async def models(self):
+        response = await provider_json("GET", self.base + "/models", self.headers)
+        items = response.get("data") or []
         models = [item["id"] for item in items if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"]]
         if not models:
             raise ValueError("The server returned no models. Load a local model or enter its ID manually.")
         return list(dict.fromkeys(models))
 
     def ask(self, task, fields):
+        # Node execution is synchronous, often inside ComfyUI's running asyncio loop.
+        # A scoped I/O loop lets Stop cancel and close the socket before returning.
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            return worker.submit(asyncio.run, interruptible(self.completion, task, fields)).result()
+
+    async def completion(self, task, fields):
         if self.base == PROVIDERS["NanoGPT"]:
             if not self.headers:
                 raise ValueError("NanoGPT key missing. Enter it on this node and click Save key & connect / load models.")
             if not self.model:
                 raise ValueError("NanoGPT key is configured. Choose a model on this node: click Save key & connect / load models, then select a model from the dropdown or enter its ID in the model field.")
-        payload = {"messages": [{"role": "system", "content": task + " Return one new answer on a single line, without labels, quotes or explanation. Avoid every recent answer."},
+        instruction = task if task == EDIT_TASK else task + " Return one new answer on a single line, without labels, quotes or explanation. Avoid every recent answer."
+        payload = {"messages": [{"role": "system", "content": instruction},
                                 {"role": "user", "content": json.dumps(fields, ensure_ascii=False)}],
                    "stream": False, "temperature": 1.0}
         if self.model:
             payload["model"] = self.model
         else:
-            self.model = payload["model"] = self.models()[0]
-        response = requests.post(self.base + "/chat/completions", json=payload, headers=self.headers,
-                                 timeout=(10, 180), allow_redirects=False)
-        if response.status_code != 200:
-            raise RuntimeError(f"Chat server returned HTTP {response.status_code}. Check the model, endpoint and credentials.")
-        value = response.json()["choices"][0]["message"]["content"] or ""
+            self.model = payload["model"] = (await self.models())[0]
+        check_interrupt()
+        response = await provider_json("POST", self.base + "/chat/completions", self.headers, payload)
+        value = response["choices"][0]["message"]["content"] or ""
         return re.sub(r"^\s*<think>.*?</think>\s*", "", value, flags=re.S).strip()
+
+
+def apply_edits(source, answer):
+    raw = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", answer, flags=re.I)
+    try:
+        edits = json.loads(raw)
+    except json.JSONDecodeError:
+        raise ValueError("Expected a JSON list of exact find/replace edits.") from None
+    if not isinstance(edits, list) or not edits:
+        raise ValueError("Supply at least one find/replace edit.")
+    spans = []
+    for edit in edits:
+        if not isinstance(edit, dict) or not isinstance(edit.get("replace"), str):
+            raise ValueError("Each edit needs find and replace strings.")
+        old = edit.get("find")
+        if not isinstance(old, str) or not old or source.count(old) != 1:
+            raise ValueError("Copy a unique find passage exactly from the supplied prompt.")
+        start = source.index(old)
+        spans.append((start, start + len(old), edit["replace"]))
+    end = 0
+    pieces = []
+    for start, stop, replacement in sorted(spans):
+        if start < end:
+            raise ValueError("Choose non-overlapping passages.")
+        pieces.extend((source[end:start], replacement))
+        end = stop
+    return "".join(pieces) + source[end:]
 
 
 def fresh(db, chat, scope, depth, task, fields, original="", word_range=None):
     feedback = {}
-    for _ in range(4):
-        value = chat.ask(task, {**fields, **feedback, "recent": history(db, scope, depth)})
+    reasons = []
+    for attempt in range(4):
+        use_edits = word_range is not None and fields["source_words"] >= 150 and attempt < 2
+        if attempt == 2 and word_range and fields["source_words"] >= 150:
+            feedback = {}
+        value = chat.ask(EDIT_TASK if use_edits else task, {**fields, **feedback, "recent": history(db, scope, depth)})
+        if use_edits:
+            try:
+                value = apply_edits(original, value)
+            except ValueError as error:
+                reasons.append(str(error))
+                feedback = {"correction": str(error)}
+                continue
         if word_range:
+            value = " ".join(line.strip() for line in value.splitlines() if line.strip())
             words = len(WORDS.findall(value))
             low, high = word_range
             if not low <= words <= high:
                 feedback = {"correction": f"Your last answer was {words} words. Return {low} to {high} words."}
+                reasons.append(feedback["correction"])
                 continue
-            if NEGATION.search(value):
-                feedback = {"correction": "Your last answer included an exclusion. Describe only visible elements that are present."}
+            exclusion = NEGATION.search(value)
+            if exclusion:
+                feedback = {"correction": f"Remove the exclusion using '{exclusion[0].strip()}'. Describe visible elements affirmatively."}
+                reasons.append(feedback["correction"])
                 continue
         if value and len(value.splitlines()) == 1 and normalized(value) != normalized(original) and remember(db, scope, value, depth):
             return value
+        if word_range:
+            feedback = {"correction": "The result repeated the source or a recent variation. Change a visible detail."}
+            reasons.append(feedback["correction"])
     if word_range:
-        raise ValueError(f"After four attempts the model did not return a distinct, single-line positive variation within {low}–{high} words.")
+        raise ValueError("No variation passed after four attempts. " + " / ".join(dict.fromkeys(reasons)))
     raise ValueError("The model did not produce a distinct single-line answer after four attempts. Try more examples, a shorter category history or another model.")
 
 
@@ -307,9 +396,23 @@ class LLMPromptVariations(LLMWildcard):
             "default": "", "multiline": True, "dynamicPrompts": False,
             "placeholder": "Additional whole-prompt rules, e.g. Keep the camera angle. Vary only the lighting.",
         })}
+        inputs["optional"]["prompt_input"] = ("STRING", {
+            "forceInput": True,
+            "tooltip": "Connect a prompt generator here to use its text in place of the prompt editor.",
+        })
+        inputs["hidden"] = {"unique_id": "UNIQUE_ID"}
         return inputs
 
-    def generate(self, prompt, provider, local_base_url, model, mode, count, additional_rules=""):
+    def generate(self, prompt, provider, local_base_url, model, mode, count, additional_rules="", prompt_input=None, unique_id=None):
+        if prompt_input is not None:
+            if unique_id is not None:
+                from .nodes import PromptServer
+                server = getattr(PromptServer, "instance", None)
+                if server and server.client_id:
+                    server.send_sync("lokitsar.prompt_input", {"node": unique_id, "text": prompt_input}, server.client_id)
+            if not prompt_input.strip():
+                raise ValueError("The connected prompt_input is empty. Check the upstream prompt generator.")
+            prompt = prompt_input
         if not prompt.strip() or mode not in (SELECTED, WHOLE) or not 1 <= count <= 20:
             raise ValueError("Choose a mode, enter a prompt and request 1–20 variations.")
         expand_wildcards = mode == WHOLE and any(m[2] is None for m in MARK.finditer(prompt))
@@ -340,4 +443,7 @@ class LLMPromptVariations(LLMWildcard):
                         raise ValueError("Could not generate a distinct prompt after four attempts.")
                 results.append(text)
         queue = "\n".join(" ".join(item.splitlines()) for item in results)
-        return {"ui": {"text": [queue]}, "result": (results[0], queue)}
+        ui = {"text": [queue]}
+        if prompt_input is not None:
+            ui["source_prompt"] = [prompt_input]
+        return {"ui": ui, "result": (results[0], queue)}

@@ -203,6 +203,9 @@ app.registerExtension({
   }],
   setup() {
     window.addEventListener("wheel", scrollNodeText, {capture: true, passive: true});
+    api.addEventListener("lokitsar.prompt_input", ({detail}) => {
+      app.graph?.getNodeById(detail.node)?.showLLMInput?.(detail.text);
+    });
   },
   beforeRegisterNodeDef(type, data) {
     if (!["LLMWildcard", "LLMPromptVariations"].includes(data.name)) return;
@@ -265,6 +268,33 @@ app.registerExtension({
         actions.append(mark);
       }
       actions.append(edit);
+      if (variation) {
+        const label = element("div", "Connected prompt input");
+        panel.append(label);
+        const manualHint = editor.placeholder;
+        let previousLink;
+        let preview = "";
+        this.syncLLMInput = () => {
+          const link = this.inputs?.find(input => input.name === "prompt_input")?.link;
+          const connected = link != null;
+          if (link !== previousLink) preview = "";
+          previousLink = link;
+          label.hidden = !connected;
+          editor.readOnly = connected;
+          editor.placeholder = connected ? "Waiting for the upstream prompt. Queue the workflow to preview it here." : manualHint;
+          editor.value = connected ? preview : (backing.value ?? "");
+          insert.disabled = connected;
+          actions.children[1].disabled = connected;
+        };
+        this.showLLMInput = text => {
+          this.syncLLMInput();
+          if (editor.readOnly) {
+            preview = text;
+            editor.value = text;
+          }
+        };
+        this.syncLLMInput();
+      }
       panel.append(editor, actions, output, copy, status);
       const controls = this.addDOMWidget("llm_tools", "llm_tools", panel, {serialize: false, hideOnZoom: false});
       controls.computeSize = width => [width, 345];
@@ -276,13 +306,23 @@ app.registerExtension({
     type.prototype.onConfigure = function () {
       configured?.apply(this, arguments);
       requestAnimationFrame(() => {
-        if (this.llmEditor) this.llmEditor.value = widget(this, "prompt").value ?? "";
+        if (this.syncLLMInput) this.syncLLMInput();
+        else if (this.llmEditor) this.llmEditor.value = widget(this, "prompt").value ?? "";
         this.resetLLMConnection?.();
       });
+    };
+    const connectionsChanged = type.prototype.onConnectionsChange;
+    type.prototype.onConnectionsChange = function (direction, slot, ...rest) {
+      const result = connectionsChanged?.call(this, direction, slot, ...rest);
+      if (direction === 1 && this.inputs?.[slot]?.name === "prompt_input") {
+        queueMicrotask(() => this.syncLLMInput?.());
+      }
+      return result;
     };
     const executed = type.prototype.onExecuted;
     type.prototype.onExecuted = function (message) {
       executed?.apply(this, arguments);
+      if (message?.source_prompt) this.showLLMInput?.(message.source_prompt[0]);
       if (this.llmOutput) this.llmOutput.value = message?.text?.[0] ?? "";
     };
   },

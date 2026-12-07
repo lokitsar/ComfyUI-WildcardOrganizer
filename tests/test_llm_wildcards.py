@@ -47,6 +47,12 @@ class Generation(unittest.TestCase):
                 assert self.path == "/v1/chat/completions"
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 owner.calls.append(body)
+                if hasattr(owner, "slow_request"):
+                    owner.slow_request.set()
+                    self.connection.settimeout(5)
+                    if self.connection.recv(1) == b"":
+                        owner.disconnected.set()
+                    return
                 answer = owner.answers.pop(0) if owner.answers else f"choice {len(owner.calls)}"
                 self.reply({"choices": [{"message": {"content": answer}}]})
 
@@ -70,6 +76,25 @@ class Generation(unittest.TestCase):
         self.assertEqual(fields["recent"], ["amber"])
         self.assertEqual(fields["category"], "eye color")
         self.assertTrue(fields["examples"])
+
+    def test_stop_closes_inflight_request_and_ends_batch(self):
+        self.slow_request = threading.Event()
+        self.disconnected = threading.Event()
+
+        class Stopped(BaseException):
+            pass
+
+        def check_stop():
+            if self.slow_request.is_set():
+                raise Stopped()
+
+        management = types.SimpleNamespace(throw_exception_if_processing_interrupted=check_stop)
+        with patch.dict(sys.modules, {"comfy.model_management": management}), self.assertRaises(Stopped):
+            llm.LLMPromptVariations().generate("A sailboat.", **self.args, mode=llm.WHOLE, count=10)
+        self.assertTrue(self.disconnected.wait(1), "Provider socket remained open after Stop")
+        self.assertEqual(len(self.calls), 1)
+        with llm.database() as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM recent").fetchone()[0], 0)
 
     def test_selection_batch_isolation_and_queue(self):
         node = llm.LLMPromptVariations()
@@ -123,6 +148,23 @@ class Generation(unittest.TestCase):
         node.generate(prompt, **self.args, mode=llm.WHOLE, count=1)
         self.assertEqual(json.loads(self.calls[-1]["messages"][1]["content"])["prompt"], "PRIVATE shore / braids.")
 
+    def test_connected_string_supplies_whole_prompt(self):
+        node = llm.LLMPromptVariations()
+        kind, options = node.INPUT_TYPES()["optional"]["prompt_input"]
+        self.assertEqual(kind, "STRING")
+        self.assertTrue(options["forceInput"])
+        args = dict(**self.args, mode=llm.WHOLE, count=1, additional_rules="Vary only the color.")
+        self.answers = ["A blue boat."] * 2
+        result = node.generate("Unused editor text", **args, prompt_input="A red boat.")
+        self.assertEqual(result["result"][0], "A blue boat.")
+        fields = json.loads(self.calls[0]["messages"][1]["content"])
+        self.assertEqual(fields["prompt"], "A red boat.")
+        self.assertEqual(fields["additional_rules"], args["additional_rules"])
+        self.assertNotIn("Unused editor text", json.dumps(self.calls))
+        with self.assertRaisesRegex(ValueError, "connected prompt_input is empty"):
+            node.generate("Unused editor text", **args, prompt_input=" ")
+        self.assertEqual(len(self.calls), 1)
+
     def test_whole_prompt_rules_and_retries(self):
         node = llm.LLMPromptVariations()
         source = "A red sailboat floats beside the stone pier at dawn."
@@ -151,13 +193,26 @@ class Generation(unittest.TestCase):
         self.assertEqual(json.loads(self.calls[-1]["messages"][1]["content"])["prompt"], "Fixed gray eyes.")
         with self.assertRaises(ValueError):
             node.generate(prompt, **self.args, mode=llm.SELECTED, count=1)
-        with patch.dict("os.environ", {"NANOGPT_API_KEY": "test-key"}), patch.object(llm.requests, "post") as post:
-            post.return_value.status_code = 200
-            post.return_value.json.return_value = {"choices": [{"message": {"content": "new shade"}}]}
+        with patch.dict("os.environ", {"NANOGPT_API_KEY": "test-key"}), patch.object(llm, "provider_json") as post:
+            post.return_value = {"choices": [{"message": {"content": "new shade"}}]}
             llm.LLMWildcard().generate("PRIVATE {{eye color}}", "NanoGPT", self.args["local_base_url"], "test-model")
-            self.assertEqual(post.call_args.args, ("https://nano-gpt.com/api/v1/chat/completions",))
-            self.assertEqual(post.call_args.kwargs["headers"], {"Authorization": "Bearer test-key"})
-            self.assertNotIn("PRIVATE", json.dumps(post.call_args.kwargs))
+            self.assertEqual(post.call_args.args[:3], ("POST", "https://nano-gpt.com/api/v1/chat/completions", {"Authorization": "Bearer test-key"}))
+            self.assertNotIn("PRIVATE", json.dumps(post.call_args.args[3]))
+
+    def test_long_variation_and_multiline_fallback(self):
+        source = "A red sailboat.\n" + "Tall grasses line the shore. " * 149 + "Four gulls circle overhead."
+        self.assertEqual(len(llm.WORDS.findall(source)), 752)
+        self.answers = [json.dumps([{"find": "red sailboat", "replace": "green sailboat"}])]
+        node = llm.LLMPromptVariations()
+        args = dict(**self.args, mode=llm.WHOLE, count=1)
+        first, lines = node.generate(source, **args)["result"]
+        self.assertEqual(first, source.replace("red sailboat", "green sailboat").replace("\n", " "))
+        self.assertEqual(lines, first)
+        self.assertEqual(len(self.calls), 1)
+        self.answers = ["invalid JSON", '[{"find":"shore","replace":"bank"}]', source.replace("red sailboat", "blue sailboat")]
+        fallback = node.generate(source, **args)["result"][0]
+        self.assertEqual(fallback, first.replace("green sailboat", "blue sailboat"))
+        self.assertEqual(len(self.calls), 4)
 
 
 class CategoryRoutes(unittest.IsolatedAsyncioTestCase):
@@ -190,22 +245,19 @@ class CategoryRoutes(unittest.IsolatedAsyncioTestCase):
                 response = await client.post(base + "key", json={"key": "fixture-key"})
                 self.assertEqual(await response.json(), {"has_key": True})
                 self.assertEqual(await (await client.get(base + "connection")).json(), {"has_key": True})
-                with patch.object(llm.requests, "get") as get:
-                    get.return_value.status_code = 200
-                    get.return_value.json.return_value = {"data": [{"id": "one"}, {"id": "two"}]}
+                with patch.object(llm, "provider_json") as get:
+                    get.return_value = {"data": [{"id": "one"}, {"id": "two"}]}
                     for provider, endpoint in llm.PROVIDERS.items():
                         response = await client.post(base + "models", json={"provider": provider})
                         self.assertEqual(await response.json(), {"models": ["one", "two"]})
-                        self.assertEqual(get.call_args.args, (endpoint + "/models",))
                         expected = {"Authorization": "Bearer fixture-key"} if provider == "NanoGPT" else {}
-                        self.assertEqual(get.call_args.kwargs["headers"], expected)
+                        self.assertEqual(get.call_args.args, ("GET", endpoint + "/models", expected))
                 chat = llm.Chat("NanoGPT", "", "two")
-                with patch.object(llm.requests, "post") as post:
-                    post.return_value.status_code = 200
-                    post.return_value.json.return_value = {"choices": [{"message": {"content": "blue"}}]}
+                with patch.object(llm, "provider_json") as post:
+                    post.return_value = {"choices": [{"message": {"content": "blue"}}]}
                     self.assertEqual(chat.ask("Choose a color", {}), "blue")
-                    self.assertEqual(post.call_args.kwargs["json"]["model"], "two")
-                    self.assertEqual(post.call_args.kwargs["headers"]["Authorization"], "Bearer fixture-key")
+                    self.assertEqual(post.call_args.args[3]["model"], "two")
+                    self.assertEqual(post.call_args.args[2]["Authorization"], "Bearer fixture-key")
 
 
 if __name__ == "__main__":
