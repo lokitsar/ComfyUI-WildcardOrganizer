@@ -748,8 +748,15 @@ function createPanel(node) {
       <input class="seed-input" type="number" min="0" max="4294967295" title="Resolution seed">
       <button class="reroll-seed" type="button">Reroll</button>
     </div>
-    <pre class="resolved-prompt">No prompt text yet.</pre>
+    <textarea class="resolved-prompt" aria-label="Resolved prompt" readonly placeholder="No prompt text yet."></textarea>
   `;
+
+  const output = panel.querySelector(".resolved-prompt");
+  output.style.userSelect = "text";
+  for (const type of ["pointerdown", "keydown"]) {
+    output.addEventListener(type, (event) => event.stopPropagation());
+  }
+  panel.querySelector(".final-label").append(makeButton("Copy Prompt", () => copyPrompt(panel)));
 
   const toolbar = panel.querySelector(".search-toolbar");
   const builderToolbar = panel.querySelector(".builder-toolbar");
@@ -1434,18 +1441,20 @@ async function updateResolvedPrompt(node, panel) {
   if (!prompt.trim()) {
     panel._lastPrompt = "";
     panel._resolvedPrompt = "";
-    outputEl.textContent = "No prompt text yet.";
+    outputEl.value = "";
+    outputEl.placeholder = "No prompt text yet.";
     return;
   }
 
   if (!root.trim()) {
     panel._lastPrompt = prompt;
     panel._resolvedPrompt = prompt;
-    outputEl.textContent = prompt;
+    outputEl.value = prompt;
     return;
   }
 
-  outputEl.textContent = "Resolving prompt...";
+  outputEl.value = "";
+  outputEl.placeholder = "Resolving prompt...";
   try {
     const data = await fetchJson("/wildcard_organizer/build", {
       method: "POST",
@@ -1465,20 +1474,36 @@ async function updateResolvedPrompt(node, panel) {
     }
     panel._lastPrompt = data.prompt || "";
     panel._resolvedPrompt = data.resolved_prompt || data.prompt || "";
-    outputEl.textContent = panel._resolvedPrompt || "No prompt text yet.";
+    outputEl.value = panel._resolvedPrompt;
+    outputEl.placeholder = "No prompt text yet.";
   } catch (error) {
     if (panel._resolveRequestId !== requestId) {
       return;
     }
     panel._lastPrompt = prompt;
-    outputEl.textContent = error.message;
+    outputEl.value = "";
+    outputEl.placeholder = error.message;
   }
 }
 
 async function copyPrompt(panel) {
-  const prompt = panel._lastPrompt || panel._resolvedPrompt || panel.querySelector(".resolved-prompt")?.textContent || panel.querySelector(".preview").textContent || "";
-  await navigator.clipboard.writeText(prompt);
-  panel.querySelector(".builder-toolbar .status").textContent = "Copied final prompt";
+  const output = panel.querySelector(".resolved-prompt");
+  const status = panel.querySelector(".builder-toolbar .status");
+  if (!output.value) {
+    status.textContent = "No resolved prompt to copy yet";
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(output.value);
+  } catch {
+    output.focus();
+    output.select();
+    if (!document.execCommand("copy")) {
+      status.textContent = "Prompt selected. Press Ctrl+C to copy";
+      return;
+    }
+  }
+  status.textContent = "Copied final prompt";
 }
 
 function clearBuilder(node, panel) {

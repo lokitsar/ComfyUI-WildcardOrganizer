@@ -8,9 +8,11 @@ const scrollSetting = "WildcardOrganizer.Canvas.ScrollNodeText";
 function scrollNodeText(event) {
   if (event.ctrlKey || event.metaKey || event.shiftKey || !event.deltaY ||
       Math.abs(event.deltaX) > Math.abs(event.deltaY)) return;
-  const area = event.target;
-  if (!(area instanceof HTMLTextAreaElement) || area.scrollHeight <= area.clientHeight ||
-      !area.closest("#graph-canvas-container, .lg-node[data-node-id], [data-wildcard-prompt-panel]")) return;
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  const organizerArea = target.closest(".wildcard-organizer .results, .wildcard-organizer .preview, .wildcard-organizer textarea");
+  if (!organizerArea && (!(target instanceof HTMLTextAreaElement) || target.scrollHeight <= target.clientHeight ||
+      !target.closest("#graph-canvas-container, .lg-node[data-node-id], [data-wildcard-prompt-panel]"))) return;
   if (app.ui.settings.getSettingValue(scrollSetting) === false) return;
   // Keep native scrolling. Nodes 2.0 forwards the event during ancestor capture.
   event.stopPropagation();
